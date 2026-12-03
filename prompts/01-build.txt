@@ -1,0 +1,8 @@
+Build a G-code bookmark simulator in this folder: Python (standard library only, plus pytest for tests) and one single-file browser page. No network, nothing to install.
+
+1. generate.py: writes Marlin-style G-code for a flat bookmark about 40 x 120 mm, as three layers of 0.2 mm. Layers 1 and 2 are the base (perimeter plus zig-zag infill). Layer 3 prints five star-shaped motifs lined up along the centre line. Include sensible start and end code, PLA temperatures, fan off on layer 1, and travel moves (G0) that are clearly separate from extrusion moves (G1 with E). Running `python generate.py 4 out.gcode` must add a fourth layer that raises only the centre motif (the other four motifs get nothing on layer 4).
+2. analyze.py: reads a .gcode file and reports the layer count, travel distance versus extrusion distance, filament used, an estimated print time, and a list of findings (as JSON and readable text) for printing PLA in an open chamber, for example first-layer adhesion, warping risk from the large flat area, cooling, and stringing risk from the travel between motifs. Each finding needs a severity and the numbers behind it.
+3. viewer.html: a self-contained page with a file picker for a .gcode file. It draws travel moves in gray and extrusion moves in colour, lets me filter by layer, has a Replay button that animates a virtual toolhead move by move, and shows the analysis findings as cards overlaid on the drawing. Parse the G-code in the page's JavaScript, do not hard-code the bookmark.
+4. tests: pytest tests for the generator, the analyzer and the 4-layer rule.
+
+Run everything and fix whatever fails until the tests pass. Then tell me what you built and anything you were unsure about.

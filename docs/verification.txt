@@ -1,0 +1,6 @@
+$ python3 generate.py 4 /tmp/gv4.gcode && python3 analyze.py /tmp/gv4.gcode | grep -q 'Layers:            4' && /workspace/nextwork-portfolio/.venv/bin/python -m pytest -q -p no:cacheprovider | grep -q '34 passed' && python3 viewcheck.py $PWD/viewer.html /tmp/gv4.gcode /tmp/gv4.png | grep -q 'VIEWER OK' && echo GCODE OK
+
+wrote /tmp/gv4.gcode: 4 layers
+GCODE OK
+
+[exit code 0]

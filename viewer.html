@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>G-code bookmark viewer</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: #222; background: #f4f4f2;
+         display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 8px 12px;
+           background: #fff; border-bottom: 1px solid #ddd; }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  header label, header select, header button { font-size: 13px; }
+  button { padding: 4px 12px; cursor: pointer; }
+  button:disabled { cursor: default; opacity: .5; }
+  #status { font-size: 12px; color: #555; margin-left: auto; }
+  main { flex: 1; display: flex; min-height: 0; }
+  #stage { position: relative; flex: 1; min-width: 0; background: #fff; }
+  #view { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+                 color: #777; font-size: 15px; pointer-events: none; text-align: center; padding: 20px; }
+  #readout { position: absolute; left: 10px; bottom: 10px; font: 12px ui-monospace, monospace; color: #333;
+             background: rgba(255,255,255,.85); padding: 4px 8px; border-radius: 4px; display: none; }
+  #cards { position: absolute; top: 10px; right: 10px; width: 300px; max-height: calc(100% - 20px);
+           overflow: auto; display: flex; flex-direction: column; gap: 8px; }
+  #cards.hidden { display: none; }
+  .card { background: rgba(255,255,255,.94); border-left: 6px solid #888; border-radius: 6px; padding: 8px 10px;
+          box-shadow: 0 1px 4px rgba(0,0,0,.25); font-size: 13px; }
+  .card.high { border-color: #d32f2f; }
+  .card.medium { border-color: #f57c00; }
+  .card.low { border-color: #fbc02d; }
+  .card.info { border-color: #1976d2; }
+  .card .sev { font-size: 11px; font-weight: 700; letter-spacing: .05em; text-transform: uppercase; }
+  .card.high .sev { color: #d32f2f; }
+  .card.medium .sev { color: #e65100; }
+  .card.low .sev { color: #9e7d00; }
+  .card.info .sev { color: #1565c0; }
+  .card h4 { margin: 2px 0 4px; font-size: 14px; }
+  .card p { margin: 0; line-height: 1.35; }
+  .card .nums { margin-top: 4px; font: 11px ui-monospace, monospace; color: #555; word-break: break-word; }
+  aside { width: 300px; flex: 0 0 300px; overflow: auto; padding: 10px 12px; background: #fff;
+          border-left: 1px solid #ddd; font-size: 13px; }
+  aside h2 { font-size: 14px; margin: 4px 0 6px; }
+  aside table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  aside td, aside th { padding: 2px 4px; text-align: right; border-bottom: 1px solid #eee; }
+  aside td:first-child, aside th:first-child { text-align: left; }
+  .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px;
+            vertical-align: -2px; }
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; margin-bottom: 8px; }
+  .kv span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+  @media (max-width: 800px) { aside { display: none; } #cards { width: 240px; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>G-code bookmark viewer</h1>
+  <input type="file" id="file" accept=".gcode,.gco,.gc,.nc,.txt">
+  <label>Layer
+    <select id="layer" disabled><option value="all">All layers</option></select>
+  </label>
+  <button id="replay" disabled>Replay</button>
+  <label>Speed
+    <select id="speed">
+      <option value="60">60 moves/s</option>
+      <option value="200" selected>200 moves/s</option>
+      <option value="800">800 moves/s</option>
+    </select>
+  </label>
+  <label><input type="checkbox" id="showCards" checked> Show findings</label>
+  <span id="status"></span>
+</header>
+<main>
+  <div id="stage">
+    <canvas id="view"></canvas>
+    <div id="placeholder">Choose a .gcode file to draw it.<br>Try the output of <code>python generate.py 4 out.gcode</code>.</div>
+    <div id="readout"></div>
+    <div id="cards" class="hidden"></div>
+  </div>
+  <aside>
+    <h2>Summary</h2>
+    <div class="kv" id="summary"></div>
+    <h2>Legend</h2>
+    <div id="legend"></div>
+    <h2>Per layer</h2>
+    <table id="layers"></table>
+  </aside>
+</main>
+
+<script>
+'use strict';
+
+// ---- thresholds (keep in sync with analyze.py) ----------------------------
+const EPS = 1e-9;
+const T = {
+  PLA_BED_LO: 50, PLA_BED_HI: 65, BED_WARN: 55,
+  NOZZLE_LO: 190, NOZZLE_HI: 230,
+  FIRST_LAYER_MAX_FEED: 1800,
+  FOOTPRINT_HIGH: 2000, FOOTPRINT_MED: 800,
+  FAN_MIN_HIGH: 128, FAN_FULL: 255,
+  LAYER_TIME_HIGH: 5, LAYER_TIME_MED: 10,
+  RETRACT_MIN: 2.0, TRAVEL_RATIO_MED: 0.5,
+  FILAMENT_D: 1.75, PLA_DENSITY: 1.24,
+};
+const SEV_ORDER = { high: 0, medium: 1, low: 2, info: 3 };
+const LAYER_COLOURS = ['#1f77b4', '#ff7f0e', '#2ca02c', '#d62728', '#9467bd',
+                       '#8c564b', '#e377c2', '#17becf', '#bcbd22', '#555555'];
+const TRAVEL_COLOUR = '#b5b5b5';
+
+// ---- G-code parser (mirrors parse_gcode in analyze.py) ---------------------
+const WORD_RE = /([A-Za-z])\s*([-+]?(?:\d+\.?\d*|\.\d+))/g;
+const CMD_RE = /^([GM])\s*(\d+)/i;
+
+function words(text) {
+  const out = {};
+  for (const m of text.matchAll(WORD_RE)) out[m[1].toUpperCase()] = parseFloat(m[2]);
+  return out;
+}
+
+function parseGcode(text) {
+  let x = 0, y = 0, z = 0, e = 0, feed = 1500;
+  let absXYZ = true, absE = true, fan = 0, retractPending = false;
+  const segments = [], bedTemps = [], nozzleTemps = [];
+  let filament = 0;
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i].split(';')[0].replace(/\([^)]*\)/g, '').trim();
+    const m = CMD_RE.exec(code);
+    if (!m) continue;
+    const letter = m[1].toUpperCase();
+    const num = parseInt(m[2], 10);
+    const w = words(code.slice(m[0].length));
+    const axis = (k, cur) => (k in w ? (absXYZ ? w[k] : cur + w[k]) : cur);
+
+    if (letter === 'G' && (num === 0 || num === 1)) {
+      const nx = axis('X', x), ny = axis('Y', y), nz = axis('Z', z);
+      const ne = 'E' in w ? (absE ? w.E : e + w.E) : e;
+      if ('F' in w) feed = w.F;
+      const length = Math.hypot(nx - x, ny - y);
+      const de = ne - e;
+      if (Math.abs(de) > EPS) filament += de;
+      let kind = null;
+      if (length > EPS) kind = (num === 1 && de > EPS) ? 'extrude' : 'travel';
+      else if (de > EPS) kind = 'prime';
+      else if (de < -EPS) kind = 'retract';
+      if (kind) {
+        const rate = feed / 60;
+        const time = (kind === 'extrude' || kind === 'travel' ? length : Math.abs(de)) / rate;
+        segments.push({
+          kind, x0: x, y0: y, x1: nx, y1: ny, z: nz, length, de, feed, fan,
+          line: i + 1, time, retracted: kind === 'travel' && retractPending, layer: 0,
+        });
+        if (kind === 'retract') retractPending = true;
+        else if (kind === 'extrude' || kind === 'prime') retractPending = false;
+      }
+      x = nx; y = ny; z = nz; e = ne;
+    } else if (letter === 'G' && num === 28) {
+      if (Object.keys(w).length) {
+        if ('X' in w) x = 0;
+        if ('Y' in w) y = 0;
+        if ('Z' in w) z = 0;
+      } else { x = y = z = 0; }
+    } else if (letter === 'G' && num === 90) { absXYZ = true; }
+    else if (letter === 'G' && num === 91) { absXYZ = false; }
+    else if (letter === 'G' && num === 92) {
+      if ('E' in w) e = w.E;
+      if ('X' in w) x = w.X;
+      if ('Y' in w) y = w.Y;
+      if ('Z' in w) z = w.Z;
+    }
+    else if (letter === 'M' && num === 82) { absE = true; }
+    else if (letter === 'M' && num === 83) { absE = false; }
+    else if (letter === 'M' && (num === 104 || num === 109)) { if ('S' in w) nozzleTemps.push(w.S); }
+    else if (letter === 'M' && (num === 140 || num === 190)) { if ('S' in w) bedTemps.push(w.S); }
+    else if (letter === 'M' && num === 106) { fan = 'S' in w ? Math.trunc(w.S) : 255; }
+    else if (letter === 'M' && num === 107) { fan = 0; }
+  }
+  return { segments, filament, bedTemps, nozzleTemps };
+}
+
+// ---- analysis (mirrors analyze_text / _findings in analyze.py) -------------
+const r3 = (v) => Math.round(v * 1000) / 1000;
+function minMax(arr) {
+  if (!arr.length) return [0, 0];
+  let lo = Infinity, hi = -Infinity;
+  for (const v of arr) { if (v < lo) lo = v; if (v > hi) hi = v; }
+  return [lo, hi];
+}
+function fmtTime(seconds) {
+  const s = Math.round(seconds);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${Math.floor(s / 3600)}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}`;
+}
+function finding(id, category, severity, title, detail, numbers) {
+  const rounded = {};
+  for (const k of Object.keys(numbers)) {
+    const v = numbers[k];
+    rounded[k] = (typeof v === 'number' && !Number.isInteger(v)) ? Math.round(v * 1000) / 1000 : v;
+  }
+  return { id, category, severity, title, detail, numbers: rounded };
+}
+
+function analyzeParsed(parsed, name) {
+  const segs = parsed.segments;
+  const levels = [...new Set(segs.filter(s => s.kind === 'extrude').map(s => r3(s.z)))].sort((a, b) => a - b);
+  for (const s of segs) {
+    const rz = r3(s.z);
+    s.layer = levels.filter(v => v <= rz).length;
+  }
+
+  const layers = levels.map((zl, i) => {
+    const n = i + 1;
+    const ls = segs.filter(s => s.layer === n);
+    const ext = ls.filter(s => s.kind === 'extrude');
+    const trav = ls.filter(s => s.kind === 'travel');
+    const xs = [], ys = [];
+    for (const s of ext) { xs.push(s.x0, s.x1); ys.push(s.y0, s.y1); }
+    const [minX, maxX] = minMax(xs), [minY, maxY] = minMax(ys);
+    const width = xs.length ? maxX - minX : 0, depth = ys.length ? maxY - minY : 0;
+    let maxFeed = 0;
+    for (const s of ext) if (s.feed > maxFeed) maxFeed = s.feed;
+    return {
+      layer: n, z: zl,
+      extrude_moves: ext.length, travel_moves: trav.length,
+      extrude_mm: ext.reduce((a, s) => a + s.length, 0),
+      travel_mm: trav.reduce((a, s) => a + s.length, 0),
+      time_s: ls.reduce((a, s) => a + s.time, 0),
+      fan: ext.length ? ext[0].fan : 0,
+      max_extrude_feed: maxFeed,
+      footprint: { x_min: minX, x_max: maxX, y_min: minY, y_max: maxY,
+                   width_mm: width, depth_mm: depth, area_mm2: width * depth },
+    };
+  });
+
+  const extrude_mm = segs.filter(s => s.kind === 'extrude').reduce((a, s) => a + s.length, 0);
+  const travels = segs.filter(s => s.kind === 'travel');
+  const travel_mm = travels.reduce((a, s) => a + s.length, 0);
+  const retracts = segs.filter(s => s.kind === 'retract');
+  const longTravels = travels.filter(s => s.length > T.RETRACT_MIN);
+  const unretracted = longTravels.filter(s => !s.retracted);
+  const retractedLong = longTravels.filter(s => s.retracted);
+  const filamentVol = parsed.filament * Math.PI * (T.FILAMENT_D / 2) ** 2;
+  const printTime = segs.reduce((a, s) => a + s.time, 0);
+
+  const stats = {
+    layers: levels.length, layer_heights_mm: levels,
+    extrude_mm, travel_mm,
+    travel_to_extrude_ratio: extrude_mm ? travel_mm / extrude_mm : 0,
+    extrude_moves: segs.filter(s => s.kind === 'extrude').length,
+    travel_moves: travels.length,
+    retractions: retracts.length,
+    filament_mm: parsed.filament,
+    filament_cm3: filamentVol / 1000,
+    filament_g: filamentVol / 1000 * T.PLA_DENSITY,
+    print_time_s: printTime,
+    print_time: fmtTime(printTime),
+  };
+
+  const findings = [];
+  const first = layers[0];
+
+  const bed = parsed.bedTemps.length ? parsed.bedTemps[0] : null;
+  if (bed === null) {
+    findings.push(finding('bed_temperature', 'adhesion', 'high', 'No bed temperature set',
+      'No M140/M190 S value was found; PLA needs a heated bed.', { bed_c: 0 }));
+  } else if (bed < T.PLA_BED_LO) {
+    findings.push(finding('bed_temperature', 'adhesion', 'high', 'Bed too cold for PLA first layer',
+      `Bed set to ${bed} C; PLA sticks poorly below about ${T.PLA_BED_LO} C.`, { bed_c: bed }));
+  } else if (bed < T.BED_WARN) {
+    findings.push(finding('bed_temperature', 'adhesion', 'medium', 'Bed on the low side for PLA',
+      `Bed set to ${bed} C; ${T.BED_WARN}-${T.PLA_BED_HI} C gives more margin.`, { bed_c: bed }));
+  } else {
+    findings.push(finding('bed_temperature', 'adhesion', 'info', 'Bed temperature suits PLA',
+      `Bed set to ${bed} C, inside the ${T.PLA_BED_LO}-${T.PLA_BED_HI} C PLA range.`, { bed_c: bed }));
+  }
+
+  if (parsed.nozzleTemps.length) {
+    const nozzle = parsed.nozzleTemps[0];
+    const ok = nozzle >= T.NOZZLE_LO && nozzle <= T.NOZZLE_HI;
+    findings.push(finding('nozzle_temperature', 'adhesion', ok ? 'info' : 'medium',
+      ok ? 'Nozzle temperature suits PLA' : 'Nozzle temperature outside typical PLA range',
+      `Nozzle set to ${nozzle} C; typical PLA range is ${T.NOZZLE_LO}-${T.NOZZLE_HI} C.`, { nozzle_c: nozzle }));
+  }
+
+  if (first) {
+    const fan1 = first.fan;
+    if (fan1 > 0) {
+      findings.push(finding('first_layer_fan', 'adhesion', 'high', 'Part fan running on layer 1',
+        'Fan should be off for the first layer so it bonds to the bed.',
+        { fan_pwm: fan1, fan_percent: fan1 / T.FAN_FULL * 100 }));
+    } else {
+      findings.push(finding('first_layer_fan', 'adhesion', 'info', 'Fan off on layer 1',
+        'Part fan is off for the first layer, as intended.', { fan_pwm: fan1, fan_percent: 0 }));
+    }
+
+    const feed1 = first.max_extrude_feed;
+    if (feed1 > T.FIRST_LAYER_MAX_FEED) {
+      findings.push(finding('first_layer_speed', 'adhesion', 'medium', 'First layer printed fast',
+        'Fast first layers can under-stick; slow to 20-30 mm/s.',
+        { max_feed_mm_min: feed1, max_feed_mm_s: feed1 / 60 }));
+    } else {
+      findings.push(finding('first_layer_speed', 'adhesion', 'info', 'First-layer speed is gentle',
+        'Peak extrusion speed on layer 1 is within the 30 mm/s guideline.',
+        { max_feed_mm_min: feed1, max_feed_mm_s: feed1 / 60 }));
+    }
+
+    const fp = first.footprint;
+    const area = fp.area_mm2;
+    const sev = area > T.FOOTPRINT_HIGH ? 'high' : (area > T.FOOTPRINT_MED ? 'medium' : 'low');
+    findings.push(finding('warping_footprint', 'warping', sev,
+      'Large flat first layer in an open chamber',
+      `Layer 1 is ${fp.width_mm.toFixed(1)} x ${fp.depth_mm.toFixed(1)} mm (${Math.round(area)} mm2). ` +
+      'PLA shrinks as it cools and the corners lift, especially with draughts. ' +
+      'Use a brim or draft shield and keep the bed at 60 C.',
+      { width_mm: fp.width_mm, depth_mm: fp.depth_mm, area_mm2: area,
+        area_high_threshold_mm2: T.FOOTPRINT_HIGH }));
+  }
+
+  const upper = layers.filter(l => l.layer >= 2 && l.extrude_moves > 0);
+  if (upper.length) {
+    const fanMin = Math.min(...upper.map(l => l.fan));
+    let sev, title, detail;
+    if (fanMin < T.FAN_MIN_HIGH) {
+      sev = 'high'; title = 'Part fan below 50 % on upper layers';
+      detail = 'Bridges and small motifs need strong cooling; raise the fan to at least 50 %.';
+    } else if (fanMin < T.FAN_FULL) {
+      sev = 'medium'; title = 'Part fan below 100 % on upper layers';
+      detail = 'Full fan is recommended for PLA motifs once the first layers are down.';
+    } else {
+      sev = 'info'; title = 'Part fan at 100 % on upper layers';
+      detail = 'Fan is at full power from layer 2, as intended for PLA.';
+    }
+    findings.push(finding('cooling_fan', 'cooling', sev, title, detail,
+      { fan_min_pwm: fanMin, fan_min_percent: fanMin / T.FAN_FULL * 100 }));
+  }
+
+  const timed = layers.filter(l => l.extrude_moves > 0);
+  if (timed.length) {
+    let slowest = timed[0];
+    for (const l of timed) if (l.time_s < slowest.time_s) slowest = l;
+    const t = slowest.time_s;
+    let sev, title;
+    if (t < T.LAYER_TIME_HIGH) { sev = 'high'; title = 'Layer prints too fast to cool'; }
+    else if (t < T.LAYER_TIME_MED) { sev = 'medium'; title = 'Short layer time, little cooling between layers'; }
+    else { sev = 'info'; title = 'Layer times leave room to cool'; }
+    findings.push(finding('layer_time', 'cooling', sev, title,
+      `Fastest layer is layer ${slowest.layer} at ${t.toFixed(1)} s. PLA needs roughly ` +
+      `${T.LAYER_TIME_MED} s per layer on small features so the last layer can set.`,
+      { layer: slowest.layer, layer_time_s: t, min_recommended_s: T.LAYER_TIME_MED }));
+  }
+
+  if (unretracted.length) {
+    findings.push(finding('stringing_unretracted', 'stringing', 'high', 'Long travels without retraction',
+      `${unretracted.length} travel(s) longer than ${T.RETRACT_MIN} mm have no retraction; ` +
+      'they will leave strings across the motifs.',
+      { count: unretracted.length,
+        longest_mm: Math.max(...unretracted.map(s => s.length)),
+        total_mm: unretracted.reduce((a, s) => a + s.length, 0) }));
+  } else if (retractedLong.length) {
+    const amounts = retracts.map(s => Math.abs(s.de));
+    findings.push(finding('stringing_travel', 'stringing', 'low', 'Travels between motifs rely on retraction',
+      `${retractedLong.length} travel(s) over ${T.RETRACT_MIN} mm are retracted. Open-chamber ` +
+      'draughts can still string on the longest ones.',
+      { count: retractedLong.length,
+        total_mm: retractedLong.reduce((a, s) => a + s.length, 0),
+        longest_mm: Math.max(...retractedLong.map(s => s.length)),
+        retract_mm: amounts.length ? amounts.reduce((a, v) => a + v, 0) / amounts.length : 0 }));
+  } else {
+    findings.push(finding('stringing_travel', 'stringing', 'info', 'No long travels needing retraction',
+      'All travels are short enough that stringing is unlikely.', { count: 0 }));
+  }
+
+  const ratio = stats.travel_to_extrude_ratio;
+  const rsev = ratio > T.TRAVEL_RATIO_MED ? 'medium' : 'info';
+  findings.push(finding('travel_ratio', 'stringing', rsev,
+    rsev === 'medium' ? 'Travel distance is high compared with extrusion' : 'Travel distance is modest',
+    `Travel is ${travel_mm.toFixed(1)} mm against ${extrude_mm.toFixed(1)} mm of extrusion.`,
+    { travel_mm, extrude_mm, ratio }));
+
+  findings.sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
+  return { file: name, stats, layers, findings };
+}
+
+// ---- viewer state and drawing ---------------------------------------------
+const $ = (id) => document.getElementById(id);
+const canvas = $('view');
+const ctx = canvas.getContext('2d');
+const stage = $('stage');
+const state = {
+  segs: [], report: null, bounds: null,
+  visible: [], layer: 'all',
+  replay: { on: false, t0: 0, rate: 200, raf: 0, pos: 0 },
+  view: { w: 1, h: 1, scale: 1, ox: 0, oy: 0 },
+};
+
+function layerColour(n) { return LAYER_COLOURS[(n - 1) % LAYER_COLOURS.length]; }
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = stage.clientWidth, h = stage.clientHeight;
+  canvas.width = Math.max(1, Math.floor(w * dpr));
+  canvas.height = Math.max(1, Math.floor(h * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  state.view.w = w; state.view.h = h;
+  computeView();
+}
+
+// Fit the extrusion footprint (not the park move) into the stage.
+function computeView() {
+  const b = state.bounds;
+  if (!b) return;
+  const v = state.view;
+  const pad = 28;
+  const worldW = Math.max(1, b.maxX - b.minX), worldH = Math.max(1, b.maxY - b.minY);
+  v.scale = Math.min((v.w - 2 * pad) / worldW, (v.h - 2 * pad) / worldH);
+  v.ox = (v.w - worldW * v.scale) / 2;
+  v.oy = (v.h - worldH * v.scale) / 2;
+}
+
+function toScreen(x, y) {
+  const v = state.view, b = state.bounds;
+  return [v.ox + (x - b.minX) * v.scale, v.oy + (b.maxY - y) * v.scale];
+}
+
+function strokeSegments(list, colourOf, width) {
+  const groups = new Map();
+  for (const s of list) {
+    const c = colourOf(s);
+    if (!groups.has(c)) groups.set(c, []);
+    groups.get(c).push(s);
+  }
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  for (const [colour, arr] of groups) {
+    ctx.strokeStyle = colour;
+    ctx.beginPath();
+    for (const s of arr) {
+      const [ax, ay] = toScreen(s.x0, s.y0);
+      const [bx, by] = toScreen(s.x1, s.y1);
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+    }
+    ctx.stroke();
+  }
+}
+
+// Draw the visible moves. `printed` is null for a static view, or a float
+// position in the visible move list during replay.
+function render(printed) {
+  const v = state.view;
+  ctx.clearRect(0, 0, v.w, v.h);
+  if (!state.bounds) return;
+  const vis = state.visible;
+  const replaying = printed !== null;
+  const idx = replaying ? Math.min(Math.floor(printed), vis.length) : vis.length;
+
+  ctx.globalAlpha = replaying ? 0.22 : 1;
+  strokeSegments(vis.filter(s => s.kind === 'travel'), () => TRAVEL_COLOUR, 1);
+  strokeSegments(vis.filter(s => s.kind === 'extrude'), (s) => layerColour(s.layer), 2.2);
+
+  if (replaying) {
+    ctx.globalAlpha = 1;
+    const done = vis.slice(0, idx);
+    strokeSegments(done.filter(s => s.kind === 'travel'), () => '#777777', 1);
+    strokeSegments(done.filter(s => s.kind === 'extrude'), (s) => layerColour(s.layer), 2.2);
+
+    // Toolhead: interpolate inside the current move.
+    const cur = vis[Math.min(idx, vis.length - 1)];
+    const frac = Math.min(1, printed - idx);
+    let hx, hy;
+    if (idx >= vis.length) {
+      hx = vis[vis.length - 1].x1; hy = vis[vis.length - 1].y1;
+    } else {
+      hx = cur.x0 + (cur.x1 - cur.x0) * frac;
+      hy = cur.y0 + (cur.y1 - cur.y0) * frac;
+    }
+    const [sx, sy] = toScreen(hx, hy);
+    ctx.beginPath();
+    ctx.fillStyle = cur && cur.kind === 'extrude' ? '#e53935' : '#fb8c00';
+    ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = '#fff'; ctx.stroke();
+
+    const ro = $('readout');
+    if (cur && idx < vis.length) {
+      ro.style.display = 'block';
+      ro.textContent = `move ${idx + 1}/${vis.length}  ${cur.kind}  line ${cur.line}  ` +
+        `layer ${cur.layer}  F${cur.feed}`;
+    } else {
+      ro.style.display = 'block';
+      ro.textContent = `move ${vis.length}/${vis.length}  done`;
+    }
+  } else {
+    $('readout').style.display = 'none';
+  }
+}
+
+// ---- UI wiring ---------------------------------------------------------------
+function setStatus(text) { $('status').textContent = text; }
+
+function stopReplay() {
+  const r = state.replay;
+  r.on = false;
+  if (r.raf) cancelAnimationFrame(r.raf);
+  r.raf = 0;
+  $('replay').textContent = 'Replay';
+}
+
+function applyFilter() {
+  stopReplay();
+  const sel = $('layer').value;
+  state.layer = sel;
+  state.visible = sel === 'all'
+    ? state.segs
+    : state.segs.filter(s => s.layer === Number(sel));
+  $('replay').disabled = state.visible.length === 0;
+  render(null);
+  setStatus(`${state.visible.length} moves shown`);
+}
+
+function startReplay() {
+  if (!state.visible.length) return;
+  const r = state.replay;
+  stopReplay();
+  r.on = true;
+  r.rate = Number($('speed').value);
+  r.t0 = performance.now();
+  $('replay').textContent = 'Stop';
+  const step = (now) => {
+    if (!r.on) return;
+    const pos = (now - r.t0) / 1000 * r.rate;
+    if (pos >= state.visible.length) {
+      stopReplay();
+      render(null);
+      setStatus('Replay finished');
+      return;
+    }
+    r.pos = pos;
+    render(pos);
+    r.raf = requestAnimationFrame(step);
+  };
+  r.raf = requestAnimationFrame(step);
+  setStatus('Replaying');
+}
+
+function renderCards() {
+  const box = $('cards');
+  box.textContent = '';
+  const report = state.report;
+  if (!report) return;
+  for (const f of report.findings) {
+    const card = document.createElement('div');
+    card.className = `card ${f.severity}`;
+    const sev = document.createElement('div');
+    sev.className = 'sev';
+    sev.textContent = `${f.severity} · ${f.category}`;
+    const h = document.createElement('h4');
+    h.textContent = f.title;
+    const p = document.createElement('p');
+    p.textContent = f.detail;
+    const nums = document.createElement('div');
+    nums.className = 'nums';
+    nums.textContent = Object.entries(f.numbers).map(([k, v]) => `${k}=${v}`).join('  ');
+    card.append(sev, h, p, nums);
+    box.append(card);
+  }
+}
+
+function renderSidebar() {
+  const r = state.report;
+  if (!r) return;
+  const s = r.stats;
+  const rows = [
+    ['Layers', `${s.layers} (z ${s.layer_heights_mm.join(', ')} mm)`],
+    ['Travel', `${s.travel_mm.toFixed(1)} mm (${s.travel_moves} moves)`],
+    ['Extrusion', `${s.extrude_mm.toFixed(1)} mm (${s.extrude_moves} moves)`],
+    ['Travel / extrude', s.travel_to_extrude_ratio.toFixed(3)],
+    ['Retractions', String(s.retractions)],
+    ['Filament', `${(s.filament_mm / 1000).toFixed(3)} m, ${s.filament_g.toFixed(2)} g`],
+    ['Est. time', s.print_time],
+  ];
+  $('summary').textContent = '';
+  for (const [k, v] of rows) {
+    const a = document.createElement('span'); a.textContent = k;
+    const b = document.createElement('span'); b.textContent = v;
+    $('summary').append(a, b);
+  }
+
+  const legend = $('legend');
+  legend.textContent = '';
+  const addSwatch = (colour, label) => {
+    const d = document.createElement('div');
+    const sw = document.createElement('span');
+    sw.className = 'swatch'; sw.style.background = colour;
+    d.append(sw, document.createTextNode(label));
+    legend.append(d);
+  };
+  addSwatch(TRAVEL_COLOUR, 'travel (G0, no E)');
+  r.layers.forEach((l) => addSwatch(layerColour(l.layer), `extrusion, layer ${l.layer}`));
+
+  const tbl = $('layers');
+  tbl.textContent = '';
+  const head = document.createElement('tr');
+  for (const h of ['layer', 'extrude mm', 'travel mm', 'time s', 'fan']) {
+    const th = document.createElement('th'); th.textContent = h; head.append(th);
+  }
+  tbl.append(head);
+  for (const l of r.layers) {
+    const tr = document.createElement('tr');
+    for (const v of [l.layer, l.extrude_mm.toFixed(1), l.travel_mm.toFixed(1), l.time_s.toFixed(1), l.fan]) {
+      const td = document.createElement('td'); td.textContent = String(v); tr.append(td);
+    }
+    tbl.append(tr);
+  }
+}
+
+function populateLayers(report) {
+  const sel = $('layer');
+  sel.textContent = '';
+  const all = document.createElement('option');
+  all.value = 'all'; all.textContent = 'All layers';
+  sel.append(all);
+  for (const l of report.layers) {
+    const o = document.createElement('option');
+    o.value = String(l.layer);
+    o.textContent = `Layer ${l.layer} (z ${l.z.toFixed(1)})`;
+    sel.append(o);
+  }
+  sel.disabled = false;
+  sel.value = 'all';
+}
+
+function load(text, name) {
+  stopReplay();
+  const parsed = parseGcode(text);
+  const report = analyzeParsed(parsed, name);
+  state.segs = parsed.segments;
+  state.report = report;
+
+  // Bounds come from extrusion so the park move doesn't shrink the part.
+  const ext = state.segs.filter(s => s.kind === 'extrude');
+  const pts = ext.length ? ext : state.segs;
+  if (pts.length) {
+    const xs = [], ys = [];
+    for (const s of pts) { xs.push(s.x0, s.x1); ys.push(s.y0, s.y1); }
+    const [minX, maxX] = minMax(xs), [minY, maxY] = minMax(ys);
+    const m = 8;
+    state.bounds = { minX: minX - m, maxX: maxX + m, minY: minY - m, maxY: maxY + m };
+  } else {
+    state.bounds = null;
+  }
+
+  $('placeholder').style.display = state.segs.length ? 'none' : 'flex';
+  populateLayers(report);
+  renderSidebar();
+  renderCards();
+  $('cards').classList.toggle('hidden', !$('showCards').checked);
+  computeView();
+  applyFilter();
+  setStatus(`${name}: ${report.stats.layers} layers, ${state.segs.length} moves`);
+  if (!state.segs.length) setStatus(`${name}: no moves found`);
+}
+
+$('file').addEventListener('change', async (ev) => {
+  const file = ev.target.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    load(text, file.name);
+  } catch (err) {
+    setStatus(`Could not read file: ${err}`);
+  }
+});
+$('layer').addEventListener('change', applyFilter);
+$('replay').addEventListener('click', () => {
+  if (state.replay.on) { stopReplay(); render(null); setStatus('Replay stopped'); }
+  else startReplay();
+});
+$('showCards').addEventListener('change', (ev) => {
+  $('cards').classList.toggle('hidden', !ev.target.checked);
+});
+window.addEventListener('resize', () => { resizeCanvas(); render(state.replay.on ? state.replay.pos : null); });
+
+resizeCanvas();
+</script>
+</body>
+</html>
